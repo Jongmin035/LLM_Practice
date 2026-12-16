@@ -50,6 +50,7 @@ n_head = 4
 n_kv_head = 2
 block_size = 32
 n_layer = 4
+window_pattern = [8, 8, 8, 8]
 
 
 class RMSNorm(nn.Module):
@@ -80,11 +81,14 @@ class SwiGLU(nn.Module):
 
 class GroupedQueryAttention(nn.Module):
 
-    def __init__(self, n_embd: int = n_embd, n_head: int = n_head, n_kv_head: int = n_kv_head):
+    def __init__(self, n_embd: int = n_embd, n_head: int = n_head, n_kv_head: int = n_kv_head, window_size: int | None = None):
         super().__init__()
         self.n_head = n_head
         self.n_kv_head = n_kv_head
         self.head_dim = n_embd // n_head
+        self.q_norm = RMSNorm(n_head * self.head_dim)
+        self.k_norm = RMSNorm(n_kv_head * self.head_dim)
+        self.window_size = window_size
         self.q_proj = nn.Linear(n_embd, n_head * self.head_dim, bias=False)
         self.k_proj = nn.Linear(n_embd, n_kv_head * self.head_dim, bias=False)
         self.v_proj = nn.Linear(n_embd, n_kv_head * self.head_dim, bias=False)
@@ -92,8 +96,12 @@ class GroupedQueryAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
-        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+
+        q = self.q_proj(x)
+        k = self.k_proj(x)
+
+        q = self.q_norm(q).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_norm(k).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
 
         q = apply_rope(q, cos, sin)
@@ -104,7 +112,10 @@ class GroupedQueryAttention(nn.Module):
         v = v.repeat_interleave(n_rep, dim=1)
 
         wei = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
-        mask = torch.tril(torch.ones(T, T, device=x.device))
+        causal = torch.tril(torch.ones(T, T, device=x.device))
+        if self.window_size is not None:
+            causal = torch.triu(causal, diagonal=-(self.window_size - 1))
+        mask = causal
         wei = wei.masked_fill(mask == 0, float("-inf"))
         wei = F.softmax(wei, dim=-1)
         out = (wei @ v).transpose(1, 2).contiguous().view(B, T, C)
@@ -114,30 +125,38 @@ class GroupedQueryAttention(nn.Module):
 
 class ModernBlock(nn.Module):
 
-    def __init__(self, n_embd: int = n_embd, n_head: int = n_head, n_kv_head: int = n_kv_head):
+    def __init__(self, n_embd: int = n_embd, n_head: int = n_head, n_kv_head: int = n_kv_head, window_size: int | None = None):
         super().__init__()
         self.norm1 = RMSNorm(n_embd)
-        self.attn = GroupedQueryAttention(n_embd, n_head, n_kv_head)
+        self.attn = GroupedQueryAttention(n_embd, n_head, n_kv_head, window_size)
         self.norm2 = RMSNorm(n_embd)
         self.ffn = SwiGLU(n_embd)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin)
-        x = x + self.ffn(self.norm2(x))
+        x = x + self.norm1(self.attn(x, cos, sin))
+        x = x + self.norm2(self.ffn(x))
         return x
 
 
 class ModernMiniLLM(nn.Module):
 
     def __init__(self, vocab_size: int = vocab_size, n_embd: int = n_embd, n_head: int = n_head,
-                 n_kv_head: int = n_kv_head, n_layer: int = n_layer, block_size: int = block_size):
+                 n_kv_head: int = n_kv_head, n_layer: int = n_layer, block_size: int = block_size,
+                 window_pattern: list[int] | None = window_pattern):
         super().__init__()
         head_dim = n_embd // n_head
         cos, sin = precompute_rope_freqs(head_dim, block_size)
         self.register_buffer("cos", cos)
         self.register_buffer("sin", sin)
         self.tok_emb = nn.Embedding(vocab_size, n_embd)
-        self.blocks = nn.ModuleList([ModernBlock(n_embd, n_head, n_kv_head) for _ in range(n_layer)])
+        if window_pattern is not None:
+            self.blocks = nn.ModuleList(
+                [ModernBlock(n_embd, n_head, n_kv_head,
+                            window_size=window_pattern[layer_idx] if window_pattern[layer_idx] != -1 else None)
+                            for layer_idx in range(n_layer)]
+            )
+        else:
+            self.blocks = nn.ModuleList([ModernBlock(n_embd, n_head, n_kv_head, window_size=None) for _ in range(n_layer)])
         self.norm_f = RMSNorm(n_embd)
         self.lm_head = nn.Linear(n_embd, vocab_size, bias=False)
 
@@ -190,6 +209,7 @@ checkpoint = {
         "n_kv_head": n_kv_head,
         "n_layer": n_layer,
         "block_size": block_size,
+        "window_pattern": window_pattern
     },
 }
 path = "modern_mini_llm.pt"

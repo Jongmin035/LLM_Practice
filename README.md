@@ -4,7 +4,7 @@ A two-part repository exploring modern decoder-only Transformer mechanics from s
 
 ## Overview
 
-1. **Part 1 — `ModernMiniLLM` (From-Scratch PyTorch Architecture):** Builds core Transformer primitives explicitly (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) without high-level model wrappers, validating tensor shapes, causal masking, and autoregressive sequence generation on a deterministic alphanumeric character-reversal task.
+1. **Part 1 — `ModernMiniLLM` (From-Scratch PyTorch Architecture):** Builds core OLMo 3–inspired decoder-only Transformer primitives explicitly (`RMSNorm` with reordered post-sublayer placement, layerwise `QK-Norm`, `RoPE`, `GQA`, `SwiGLU`, and hybrid 3:1 sliding-window + global causal attention) without high-level model wrappers, validating tensor shapes, receptive-field masking, and autoregressive sequence generation on a deterministic alphanumeric character-reversal task.
 2. **Part 2 — Local Inference Serving & Concurrency Benchmark (`llama.cpp`):** Serves a quantized `Qwen3.5-0.8B` (`GGUF`) model via `llama.cpp`'s OpenAI-compatible HTTP server (`llama serve`) and benchmarks Time-to-First-Token (TTFT) and token throughput under concurrent streaming load (`asyncio` + `openai`) across different parallel slot counts (`-np`).
 
 ---
@@ -12,11 +12,12 @@ A two-part repository exploring modern decoder-only Transformer mechanics from s
 ## Part 1: `ModernMiniLLM` Architecture
 
 - **Token Embeddings (`nn.Embedding`):** Maps a 39-character vocabulary (`a-z`, `0-9`, `>`, `.`, `_`) into `d_model = 64` vectors with no learned absolute positional embeddings.
-- **Pre-Norm Residual Blocks (`ModernBlock` x 4):** Applies `RMSNorm` before both attention and feed-forward sub-layers (`x = x + sublayer(norm(x))`).
-- **Rotary Position Embeddings (`RoPE`):** Precomputes `cos` and `sin` frequency tables as registered model buffers (`register_buffer`) and rotates 2D coordinate pairs in `Q` and `K` across positions.
-- **Grouped-Query Attention (`GroupedQueryAttention`):** Uses `n_head = 4` query heads sharing `n_kv_head = 2` key/value heads (`head_dim = 16`) via `repeat_interleave`, scaled dot-product attention (`head_dim ** -0.5`), and a lower-triangular causal mask.
+- **Reordered Post-Sublayer Norm Blocks (`ModernBlock` x 4):** Following OLMo 3's `ReorderedNormTransformerBlock`, applies `RMSNorm` to the *output* of each attention and feed-forward sub-layer prior to residual addition (`x = x + norm(sublayer(x))`) to control residual stream magnitude across depth.
+- **Grouped-Query Attention with Layerwise QK-Norm (`GroupedQueryAttention`):** Uses `n_head = 4` query heads sharing `n_kv_head = 2` key/value heads (`head_dim = 16`) via `repeat_interleave`, applying layerwise `RMSNorm` across flattened `Q` (`n_head * head_dim`) and `K` (`n_kv_head * head_dim`) projections **before** head reshaping and `RoPE` rotation.
+- **Hybrid 3:1 Sliding-Window & Global Causal Attention:** Interleaves 3 local sliding-window attention layers (`window_size = 8`, attending to `[i - 7, i]`) with 1 full-context causal layer (`window_pattern = [8, 8, 8, -1]`) so local layers bound attention span while the global layer bridges full-sequence dependencies.
+- **Rotary Position Embeddings (`RoPE`):** Precomputes `cos` and `sin` frequency tables as registered model buffers (`register_buffer`) and rotates 2D coordinate pairs in normalized `Q` and `K` across positions.
 - **SwiGLU Feed-Forward Network (`SwiGLU`):** Gated MLP (`F.silu(w_gate(x)) * w_up(x)`) with `hidden_dim = 176` (`~8/3 * d_model`) and bias-free linear projections.
-- **Output Head & Checkpointing:** Final `RMSNorm` followed by a bias-free linear projection to vocabulary logits, cross-entropy loss, and `torch.save` checkpoint serialization.
+- **Output Head & Checkpointing:** Final `RMSNorm` followed by a bias-free linear projection to vocabulary logits, cross-entropy loss, and `torch.save` checkpoint serialization (including `window_pattern` config).
 
 ### Model Configuration
 
@@ -30,6 +31,7 @@ A two-part repository exploring modern decoder-only Transformer mechanics from s
 | `head_dim` | `16` |
 | `ffn_hidden` | `176` |
 | `block_size` | `32` |
+| `window_pattern` | `[8, 8, 8, -1]` |
 | `batch_size` | `64` |
 | `seq_length` | `12` |
 
@@ -48,6 +50,7 @@ Step 1000 | Loss: 1.3178 | Test '9x7w5t3r1p0m>' -> '9x7w5t3r1p0m>m0p1r3t5w7x9...
 
 - **Loss plateau around `~1.318`:** Cross-entropy averages across all `T = 30` sequence positions. While the reversed suffix (`m0p1r3t5w7x9`) and trailing `.` tokens become deterministic by Step 200, the initial 12-character input prefix consists of independent random characters whose irreducible entropy holds batch-average loss above zero.
 - **Buffer lifecycle:** Moving precomputed `RoPE` `cos` and `sin` tables into `register_buffer` inside `ModernMiniLLM.__init__` avoids recomputing trigonometric tables on every forward pass while keeping device transfers and `state_dict` serialization automatic.
+- **Sliding-window vs. global layer ablation:** With `window_pattern = [8, 8, 8, -1]` (3 local window layers + 1 global layer), the model solves the 12-character reversal (`T = 30` tokens) cleanly; restricting all 4 layers to local windows (`[8, 8, 8, 8]`) degrades predictions on the later reversed characters that depend on the earliest input tokens, demonstrating why OLMo 3 interleaves periodic global attention layers.
 
 ---
 
