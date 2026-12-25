@@ -4,9 +4,9 @@ Exploratory Colab notebook testing `ModernMiniLLM` (RMSNorm, RoPE, Grouped-Query
 
 ## Contents
 - `LLM_notebook.ipynb` — Dataset generation, `ModernMiniLLM` definition, 3-way training loop, and Step 4 causal tests.
-- `checkpoints/modern_mini_llm_direct.pt`
-- `checkpoints/modern_mini_llm_cot.pt`
-- `checkpoints/modern_mini_llm_latent.pt`
+- `modern_mini_llm_direct.pt`
+- `modern_mini_llm_cot.pt`
+- `modern_mini_llm_latent.pt`
 
 ## 3-Way Training Summary (2,000 steps)
 | Mode | Final `train_loss` | Final `val_loss` | Peak `val_acc` | Final `val_acc` |
